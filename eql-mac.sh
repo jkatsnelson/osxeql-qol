@@ -59,17 +59,45 @@ wine_env(){
   export WINEDLLOVERRIDES="mscoree,mshtml=" WINEDEBUG="${WINEDEBUG:--all}"
   unset WINELOADER
 }
-wake(){ # keep the DISPLAY awake ONLY while EQ runs, then let it sleep normally again.
+wake(){ # hold power assertions scoped to what's ACTUALLY running, then sleep normally again.
   # Display sleep tears down the Metal surface and DXMT loses the D3D->Metal context,
-  # which crashes eqgame — so we hold a caffeinate assertion tied to the game's lifetime
-  # and release it the moment the launcher/eqgame exit (your normal sleep timer returns).
+  # which crashes eqgame — so the display assertion is real, but it has to be scoped to
+  # eqgame itself. LaunchPad stays open long after you quit the game (and wine's virtual
+  # desktop outlives both), so "EQ is running" = LaunchPad pins the screen on all session.
   pkill -f 'caffeinate -dimsu' 2>/dev/null
-  nohup bash -c '
-    caffeinate -dimsu & caf=$!
-    for _ in $(seq 1 90); do pgrep -f "eqgame.exe|LaunchPad.exe" >/dev/null && break; sleep 1; done
-    while pgrep -f "eqgame.exe|LaunchPad.exe" >/dev/null; do sleep 10; done
-    kill "$caf" 2>/dev/null
-  ' >/dev/null 2>&1 & disown; }
+  nohup "$0" --wake-watch >/dev/null 2>&1 & disown; }
+
+wake_watch(){ # internal: detached re-exec of ourselves, spawned by wake()
+  # Two tiers: eqgame -> -dimsu (display too), LaunchPad only -> -ims (system stays up
+  # for the multi-GB download, display free to hit its normal timer), neither -> nothing.
+  # The [b]racket patterns stop the greps matching their own command lines (the old
+  # `pgrep -f "eqgame.exe|LaunchPad.exe"` matched the watcher's own argv, so it never
+  # released), and ' /desktop=' drops wine's explorer, which carries LaunchPad.exe as an
+  # argument. Exits once the game and launcher are both gone, or if neither shows up.
+  local caf="" mode="" want procs grace=24 seen=0
+  trap '[ -n "$caf" ] && kill "$caf" 2>/dev/null' EXIT
+  while :; do
+    procs=$(ps -Ao command= -ww | grep -v ' /desktop=')
+    if   printf '%s\n' "$procs" | grep -q '[e]qgame\.exe'; then want="-dimsu"
+    elif printf '%s\n' "$procs" | grep -q '[L]aunchPad';    then want="-ims"
+    else want=""; fi
+    if [ -n "$want" ]; then
+      seen=1
+    elif [ "$seen" = 1 ]; then
+      break
+    else
+      grace=$((grace - 1))
+      if [ "$grace" -le 0 ]; then break; fi
+    fi
+    if [ -n "$caf" ] && ! kill -0 "$caf" 2>/dev/null; then caf=""; mode=""; fi
+    if [ "$want" != "$mode" ]; then
+      [ -n "$caf" ] && kill "$caf" 2>/dev/null
+      caf=""
+      if [ -n "$want" ]; then caffeinate $want & caf=$!; fi
+      mode="$want"
+    fi
+    sleep 5
+  done; }
 kill_wine(){ "$WD/bin/wineserver" -k 2>/dev/null; pkill -9 -f 'winedevice|explorer.exe|LaunchPad|rpcss|eqgame' 2>/dev/null; sleep 2; }
 clean_winetemp(){ rm -rf "${TMPDIR:-/tmp}"/winetemp-* 2>/dev/null; }
 start_rpcss(){ nohup "$WD/bin/wine" rpcss.exe >/dev/null 2>&1 & disown; sleep 2; }
@@ -159,6 +187,7 @@ case "${1:-}" in
   setup)   shift; cmd_setup "${1:-}" ;;
   libs)    ensure_osxeql; cmd_libs ;;
   install) shift; ensure_osxeql; cmd_install "${1:-}" ;;
+  --wake-watch) wake_watch ;;
   launch)  cmd_launch ;;
   play)    cmd_play ;;
   doctor)  cmd_doctor ;;
